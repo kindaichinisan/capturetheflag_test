@@ -16,7 +16,9 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-
+import time
+import requests
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 class Relay:
     def __init__(self, base: str, launch_key: str) -> None:
@@ -24,20 +26,50 @@ class Relay:
         self.launch_key = launch_key
         self.access_token = ""
         self.refresh_token = ""
+        self.session = requests.Session()
 
-    def request(self, method: str, path: str, body: dict | None = None, headers: dict | None = None):
-        data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(self.base + path, data=data, method=method)
-        req.add_header("Content-Type", "application/json")
+    # def request(self, method: str, path: str, body: dict | None = None, headers: dict | None = None):
+    #     data = json.dumps(body).encode() if body is not None else None
+    #     req = urllib.request.Request(self.base + path, data=data, method=method)
+    #     req.add_header("Content-Type", "application/json")
+    #     if self.access_token:
+    #         req.add_header("Authorization", f"Bearer {self.access_token}")
+    #     for k, v in (headers or {}).items():
+    #         req.add_header(k, v)
+    #     try:
+    #         with urllib.request.urlopen(req, timeout=30) as r:
+    #             return r.status, json.loads(r.read() or b"{}")
+    #     except urllib.error.HTTPError as e:
+    #         return e.code, json.loads(e.read() or b"{}")
+
+    def request(self, method, path, body=None, headers=None):
+        req_headers = {
+            "Content-Type": "application/json"
+        }
+
         if self.access_token:
-            req.add_header("Authorization", f"Bearer {self.access_token}")
-        for k, v in (headers or {}).items():
-            req.add_header(k, v)
+            req_headers["Authorization"] = f"Bearer {self.access_token}"
+
+        if headers:
+            req_headers.update(headers)
+
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                return r.status, json.loads(r.read() or b"{}")
-        except urllib.error.HTTPError as e:
-            return e.code, json.loads(e.read() or b"{}")
+            r = self.session.request(
+                method,
+                self.base + path,
+                json=body,
+                headers=req_headers,
+                timeout=30
+            )
+
+            try:
+                return r.status_code, r.json()
+            except ValueError:
+                return r.status_code, {}
+
+        except requests.RequestException as e:
+            print(f"Request error: {e}")
+            return 0, {}
 
     def login(self) -> None:
         status, out = self.request("POST", "/v1/auth/login", {"launch_key": self.launch_key})
@@ -88,37 +120,117 @@ def main() -> None:
     cursor = 0
     while True:
         status, feed = relay.request("GET", f"/v1/runs/{run_id}/feed?cursor={cursor}")
+
+        # start = time.perf_counter()
         if status == 401: #expired token
             relay.refresh()
             status, feed = relay.request("GET", f"/v1/runs/{run_id}/feed?cursor={cursor}")
+        if status == 429: #rate limited
+            print("rate limited, sleeping 1s")
+            time.sleep(1)
+            status, feed = relay.request("GET", f"/v1/runs/{run_id}/feed?cursor={cursor}")
+        # start2 = time.perf_counter()
         if status != 200:
             print("feed error:", status, feed)
             break
+        # start3 = time.perf_counter()
         print(f"feed: {feed}")
+        # start4 = time.perf_counter()
 
+        # feed["items"].sort(key=lambda x: (x["not_before"], ["due_by"]))
+        print(feed['server_time'])
+        # start5 = time.perf_counter()
+
+        # print(f"Execution time2: {(start2 - start) * 1000:.3f} ms")
+        # print(f"Execution time3: {(start3 - start2) * 1000:.3f} ms")
+        # print(f"Execution time4: {(start4 - start3) * 1000:.3f} ms")
+        # print(f"Execution time5: {(start5 - start4) * 1000:.3f} ms")
+
+        ack_bodies=[]
+        wait_list=[]
         for delivery in feed["items"]:
-            # wait until the delivery may be acknowledged
             wait = delivery["not_before"] - feed['server_time']
-
+            wait_list.append(wait)
+            body = {"item_id": delivery["id"], "checksum": checksum(nonce, delivery["id"], delivery["payload"])}
+            ack_bodies.append(body)
+            
+        def send_ack(body, wait):
             if wait > 0:
                 time.sleep(wait)
-            body = {"item_id": delivery["id"], "checksum": checksum(nonce, delivery["id"], delivery["payload"])}
-            print(f"body: {body}")
-            if status == 401:
-                relay.refresh()
-            status, out = relay.request("POST", f"/v1/runs/{run_id}/acks", body, {"Idempotency-Key": str(uuid.uuid4())})
+            status, response = relay.request(
+                "POST",
+                f"/v1/runs/{run_id}/acks",
+                body, {"Idempotency-Key": str(uuid.uuid4())})
+            
+            
 
-            if status == 401:
-                relay.refresh()
-                status, out = relay.request("POST", f"/v1/runs/{run_id}/acks", body, {"Idempotency-Key": str(uuid.uuid4())})
-            print("ack", delivery["id"], status, out)
+            return body, status, response
+
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            futures = [
+                executor.submit(send_ack, body, wait)
+                for body, wait in zip(ack_bodies, wait_list)
+            ]
+
+            for future in as_completed(futures):
+                body, status, response = future.result()
+
+                if status == 401:
+                    relay.refresh()
+                    status, response = relay.request("POST", f"/v1/runs/{run_id}/acks", body, {"Idempotency-Key": str(uuid.uuid4())})
+                while status == 429:
+                    print("rate limited, sleeping 1s")
+                    time.sleep(1)
+                    status, response = relay.request("POST", f"/v1/runs/{run_id}/acks", body, {"Idempotency-Key": str(uuid.uuid4())})
+                print(body["item_id"], status, response)
+        
+        # for delivery in feed["items"]:
+        #     # wait until the delivery may be acknowledged
+            
+        #     start6 = time.perf_counter()
+        #     wait = delivery["not_before"] - ref_time
+
+        #     if wait > 0:
+        #         time.sleep(wait)
+        #     body = {"item_id": delivery["id"], "checksum": checksum(nonce, delivery["id"], delivery["payload"])}
+        #     print(f"body: {body}")
+        #     if status == 401:
+        #         relay.refresh()
+            
+        #     start7 = time.perf_counter()
+        #     str_a=str(uuid.uuid4())
+        #     start8 = time.perf_counter()
+        #     status, out = relay.request("POST", f"/v1/runs/{run_id}/acks", body, {"Idempotency-Key": str_a})
+        #     start9 = time.perf_counter()
+
+        #     if status == 401:
+        #         relay.refresh()
+        #         status, out = relay.request("POST", f"/v1/runs/{run_id}/acks", body, {"Idempotency-Key": str(uuid.uuid4())})
+        #     while status == 429:
+        #         print("rate limited, sleeping 1s")
+        #         time.sleep(1)
+        #         status, out = relay.request("POST", f"/v1/runs/{run_id}/acks", body, {"Idempotency-Key": str(uuid.uuid4())})    
+            
+        #     print(f"Execution time7: {(start7 - start6) * 1000:.3f} ms")
+        #     print(f"Execution time8: {(start8 - start7) * 1000:.3f} ms")
+        #     print(f"Execution time9: {(start9 - start8) * 1000:.3f} ms")
+        #     print("ack", delivery["id"], status, out)
+
+        #     ref_time=delivery["not_before"]
         cursor = feed["next_cursor"]
 
         status, state = relay.request("GET", f"/v1/runs/{run_id}")
         if status == 200 and state.get("status") != "running":
             print("run finished:", state)
             break
-        time.sleep(2)
+
+        while status == 429:
+            print("rate limited, sleeping 1s")
+            time.sleep(1)
+            status, response = relay.request("POST", f"/v1/runs/{run_id}/acks", body, {"Idempotency-Key": str(uuid.uuid4())})
+        time.sleep(1)
+
+        print()
 
 
 if __name__ == "__main__":
