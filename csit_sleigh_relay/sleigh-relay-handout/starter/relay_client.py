@@ -45,6 +45,17 @@ class Relay:
             raise SystemExit(f"login failed: {out}")
         self.access_token = out["access_token"]
         self.refresh_token = out["refresh_token"]
+        print(f"self.access_token: {self.access_token}")
+        print(f"self.refresh_token: {self.refresh_token}")
+
+    def refresh(self) -> None:
+        # print(f"self.refresh_token: {self.refresh_token}")
+        status, out = self.request("POST", "/v1/auth/refresh", {"refresh_token": self.refresh_token})
+        if status != 200:
+            raise SystemExit(f"login failed: {out}")
+        self.access_token = out["access_token"]
+        self.refresh_token = out["refresh_token"]
+        # print(f"self.refresh_token: {self.refresh_token}")
 
 
 def checksum(nonce: str, item_id: str, payload: dict) -> str:
@@ -77,18 +88,29 @@ def main() -> None:
     cursor = 0
     while True:
         status, feed = relay.request("GET", f"/v1/runs/{run_id}/feed?cursor={cursor}")
+        if status == 401: #expired token
+            relay.refresh()
+            status, feed = relay.request("GET", f"/v1/runs/{run_id}/feed?cursor={cursor}")
         if status != 200:
             print("feed error:", status, feed)
             break
+        print(f"feed: {feed}")
 
         for delivery in feed["items"]:
             # wait until the delivery may be acknowledged
-            wait = delivery["not_before"] - time.time()
+            wait = delivery["not_before"] - feed['server_time']
+
             if wait > 0:
                 time.sleep(wait)
             body = {"item_id": delivery["id"], "checksum": checksum(nonce, delivery["id"], delivery["payload"])}
-            status, out = relay.request("POST", f"/v1/runs/{run_id}/acks", body,
-                                        {"Idempotency-Key": str(uuid.uuid4())})
+            print(f"body: {body}")
+            if status == 401:
+                relay.refresh()
+            status, out = relay.request("POST", f"/v1/runs/{run_id}/acks", body, {"Idempotency-Key": str(uuid.uuid4())})
+
+            if status == 401:
+                relay.refresh()
+                status, out = relay.request("POST", f"/v1/runs/{run_id}/acks", body, {"Idempotency-Key": str(uuid.uuid4())})
             print("ack", delivery["id"], status, out)
         cursor = feed["next_cursor"]
 
